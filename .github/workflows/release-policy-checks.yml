@@ -1,4 +1,4 @@
-name: Release policy race and coverage checks
+name: Release policy full test suite
 on:
   push:
     branches: [verify/release-policy-linux]
@@ -8,11 +8,43 @@ jobs:
   check:
     if: github.repository == 'ajaysurya1221/waza'
     runs-on: ubuntu-latest
-    timeout-minutes: 170
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: native
+            shard: 0
+          - group: native
+            shard: 1
+          - group: native
+            shard: 2
+          - group: native
+            shard: 3
+          - group: native
+            shard: 4
+          - group: native
+            shard: 5
+          - group: native
+            shard: 6
+          - group: native
+            shard: 7
+          - group: native
+            shard: 8
+          - group: remaining
+            shard: 0
+          - group: remaining
+            shard: 1
+          - group: remaining
+            shard: 2
+          - group: remaining
+            shard: 3
     env:
       WAZA_COMPLEXITY_BASE: dc5e6152bff503ee6442520d03b54d39a8cfadb3
-      GOFLAGS: -timeout=80m -p=1
-      GOMEMLIMIT: 1500MiB
+      GOFLAGS: -timeout=60m -p=3
+      GOMEMLIMIT: 2400MiB
+      GROUP: ${{ matrix.group }}
+      SHARD: ${{ matrix.shard }}
       NO_COLOR: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -53,26 +85,79 @@ jobs:
           sudo mkswap "$reserve"
           sudo swapon "$reserve"
           free -m
-      - name: Run the full suite
+      - name: Assign the complete inventory with the repository planners
         run: |
           set -euo pipefail
-          (
-            while true; do
-              date -u
-              df -h "$RUNNER_TEMP"
-              free -m
-              ps -eo comm,rss --sort=-rss | head -10 || true
-              sleep 60
+          make build-web
+          go list ./... | grep -v '/node_modules' | LC_ALL=C sort > "$RUNNER_TEMP/packages"
+          scripts=.github/scripts
+          work="$RUNNER_TEMP"
+          native=github.com/microsoft/waza/internal/controlledcomparison
+          test "$(grep -Fxc "$native" "$work/packages")" = 1
+          grep -Fxv "$native" "$work/packages" > "$work/rest"
+          : > "$work/filter"
+          if [ "$GROUP" = native ]; then
+            echo "$native" > "$work/assigned"
+            go test -race -covermode=atomic -list . "$native" |
+              awk '/^(Test|Fuzz|Example)[^[:space:]]*$/ {print}' | LC_ALL=C sort > "$work/all"
+            for part in {0..8}; do
+              python3 "$scripts/go_test_shard_plan.py" "$scripts/go_test_shard_durations.tsv" "$part" < "$work/all" > "$work/n.$part"
             done
-          ) &
-          monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true' EXIT
-          make test 2>&1 | tee "$RUNNER_TEMP/suite.log" | awk '/^(--- FAIL:|FAIL|fatal error:|panic:|go: |# |WARNING: DATA RACE|make:|ok[[:space:]]|total:|--- PASS: TestAssess)/ {print; fflush()}'
-          grep -E '^--- PASS: TestAssessDecisionOutcomes ' "$RUNNER_TEMP/suite.log"
-          grep -E '^--- PASS: TestAssessNoninferiorityAtMargin ' "$RUNNER_TEMP/suite.log"
+            LC_ALL=C sort "$work"/n.? | diff -u "$work/all" -
+            cp "$work/n.$SHARD" "$work/expected"
+            echo "-run=^($(paste -sd'|' "$work/expected"))$" > "$work/filter"
+          else
+            plan=("$scripts/go_remaining_shard_plan.py" "$scripts/go_remaining_package_durations.tsv")
+            for part in {0..3}; do
+              python3 -B "${plan[@]}" "$part" --profile linux < "$work/rest" > "$work/r.$part"
+            done
+            cmp "$work/r.0" "$work/r.1"
+            test "$(cat "$work/r.0")" = github.com/microsoft/waza/cmd/waza
+            LC_ALL=C sort "$work/r.1" "$work/r.2" "$work/r.3" | diff -u "$work/rest" -
+            cp "$work/r.$SHARD" "$work/assigned"
+            mapfile -t pkgs < "$work/assigned"
+            go test -race -covermode=atomic -json -list . "${pkgs[@]}" |
+              node "$scripts/ci-evidence.cjs" discover "$work/discovered"
+            if [ "$SHARD" -lt 2 ]; then
+              for part in 0 1; do
+                python3 -B "${plan[@]}" "$part" --profile linux --tests "$work/discovered" < "$work/rest" > "$work/cli.$part"
+              done
+              LC_ALL=C sort "$work/discovered" > "$work/full"
+              LC_ALL=C sort "$work/cli.0" "$work/cli.1" | diff -u "$work/full" -
+              cut -d: -f3 "$work/cli.$SHARD" > "$work/expected"
+              python3 -B "${plan[@]}" "$SHARD" --profile linux --go-args "$work/discovered" < "$work/rest" | paste -sd= > "$work/filter"
+            else
+              cut -d: -f3 "$work/discovered" > "$work/expected"
+            fi
+          fi
+          test -s "$work/expected"
+          test -s "$work/assigned"
+          wc -l "$work/expected" "$work/assigned" "$work/packages"
+          cat "$work/assigned"
+          sha256sum "$work/packages" "$work/expected"
+      - name: Run make test with race detection and coverage
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP"
+          filter=$(sed 's/\$/$$/g' "$work/filter")
+          args=$(paste -sd' ' "$work/assigned")
+          if [ -n "$filter" ]; then args="'$filter' $args"; fi
+          echo "Selection $args"
+          make test GO_PACKAGES="-count=1 $args" 2>&1 | tee "$work/suite.log" |
+            awk '/^(--- FAIL:|FAIL|fatal error:|panic:|go: |# |WARNING: DATA RACE|make:|ok[[:space:]]|total:|--- PASS: TestAssess)/ {print; fflush()}'
+          test -s coverage.out
+          if grep -Fxq github.com/microsoft/waza/internal/releasepolicy "$work/assigned"; then
+            grep -E '^--- PASS: TestAssessDecisionOutcomes ' "$work/suite.log"
+            grep -E '^--- PASS: TestAssessNoninferiorityAtMargin ' "$work/suite.log"
+          fi
+          if [ -s "$work/filter" ]; then
+            LC_ALL=C sort "$work/expected" > "$work/names"
+            sed -nE 's/.*--- (PASS|SKIP): ((Test|Example|Fuzz)[[:alnum:]_]*) .*/\2/p' "$work/suite.log" | LC_ALL=C sort > "$work/finished"
+            diff -u "$work/names" "$work/finished"
+          fi
+          echo "Verified $GROUP $SHARD, $(wc -l < "$work/expected") top-level targets"
       - if: always()
         name: Confirm runtime guard
         run: |
           test -n "$COPILOT_CLI_PATH"
           test ! -e "$COPILOT_CLI_PATH.invoked"
-
