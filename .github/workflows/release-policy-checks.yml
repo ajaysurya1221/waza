@@ -8,11 +8,11 @@ jobs:
   check:
     if: github.repository == 'ajaysurya1221/waza'
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 170
     env:
       WAZA_COMPLEXITY_BASE: dc5e6152bff503ee6442520d03b54d39a8cfadb3
-      GOFLAGS: -timeout=60m -p=3
-      GOMEMLIMIT: 2200MiB
+      GOFLAGS: -timeout=80m -p=1
+      GOMEMLIMIT: 1500MiB
       NO_COLOR: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -44,6 +44,15 @@ jobs:
           jq --version
           python3 --version
           go version
+      - name: Reserve disk-backed memory for race instrumentation
+        run: |
+          reserve="$RUNNER_TEMP/race.swap"
+          test ! -e "$reserve"
+          sudo fallocate -l 12G "$reserve"
+          sudo chmod 600 "$reserve"
+          sudo mkswap "$reserve"
+          sudo swapon "$reserve"
+          free -m
       - name: Run the full suite
         run: |
           set -euo pipefail
@@ -52,6 +61,7 @@ jobs:
               date -u
               df -h "$RUNNER_TEMP"
               free -m
+              ps -eo comm,rss --sort=-rss | head -10 || true
               sleep 60
             done
           ) &
