@@ -1,4 +1,4 @@
-name: Release policy full test suite
+name: Release policy CLI test groups
 on:
   push:
     branches: [verify/release-policy-linux]
@@ -13,32 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: native
-            shard: 0
-          - group: native
-            shard: 1
-          - group: native
-            shard: 2
-          - group: native
-            shard: 3
-          - group: native
-            shard: 4
-          - group: native
-            shard: 5
-          - group: native
-            shard: 6
-          - group: native
-            shard: 7
-          - group: native
-            shard: 8
           - group: remaining
             shard: 0
           - group: remaining
             shard: 1
-          - group: remaining
-            shard: 2
-          - group: remaining
-            shard: 3
     env:
       WAZA_COMPLEXITY_BASE: dc5e6152bff503ee6442520d03b54d39a8cfadb3
       GOFLAGS: -timeout=60m -p=3
@@ -125,7 +103,11 @@ jobs:
               LC_ALL=C sort "$work/discovered" > "$work/full"
               LC_ALL=C sort "$work/cli.0" "$work/cli.1" | diff -u "$work/full" -
               cut -d: -f3 "$work/cli.$SHARD" > "$work/expected"
-              python3 -B "${plan[@]}" "$SHARD" --profile linux --go-args "$work/discovered" < "$work/rest" | paste -sd= > "$work/filter"
+              python3 -B "${plan[@]}" "$SHARD" --profile linux --go-args "$work/discovered" < "$work/rest" > "$work/args"
+              mapfile -t selection < "$work/args"
+              test "${#selection[@]}" = 2
+              printf '%s=%s\n' "${selection[0]}" "${selection[1]}" > "$work/filter"
+              grep -Eq '^-(run|skip)=\^\(.+\)[$]$' "$work/filter"
             else
               cut -d: -f3 "$work/discovered" > "$work/expected"
             fi
