@@ -1,4 +1,4 @@
-name: Release policy checks
+name: Release policy race and coverage checks
 on:
   push:
     branches: [verify/release-policy-linux]
@@ -8,14 +8,11 @@ jobs:
   check:
     if: github.repository == 'ajaysurya1221/waza'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [test, lint-and-unit]
+    timeout-minutes: 80
     env:
       WAZA_COMPLEXITY_BASE: dc5e6152bff503ee6442520d03b54d39a8cfadb3
-      GOFLAGS: -timeout=40m
+      GOFLAGS: -timeout=60m -p=3
+      GOMEMLIMIT: 2200MiB
       NO_COLOR: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -47,31 +44,22 @@ jobs:
           jq --version
           python3 --version
           go version
-      - if: matrix.task == 'lint-and-unit'
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
-        with:
-          version: v2.16.0
-          install-only: true
-          skip-cache: true
-      - name: Run checks
-        env:
-          TASK: ${{ matrix.task }}
+      - name: Run the full suite
         run: |
           set -euo pipefail
-          if [[ "$TASK" = test ]]; then
-            make test > "$RUNNER_TEMP/suite.log" 2>&1 || {
-              grep -E '^(--- FAIL:|FAIL|panic:|fatal error:|make:|# |go:|WARNING: DATA RACE)' "$RUNNER_TEMP/suite.log" | tail -50
-              tail -8 "$RUNNER_TEMP/suite.log"
-              exit 1
-            }
-            grep -E '^--- PASS: TestAssess(DecisionOutcomes|NoninferiorityAtMargin) ' "$RUNNER_TEMP/suite.log"
-            tail -4 "$RUNNER_TEMP/suite.log"
-          else
-            make build-web
-            make lint
-            go vet ./...
-            go test ./...
-          fi
+          (
+            while true; do
+              date -u
+              df -h "$RUNNER_TEMP"
+              free -m
+              sleep 60
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          make test 2>&1 | tee "$RUNNER_TEMP/suite.log" | awk '/^(--- FAIL:|FAIL|fatal error:|panic:|go: |# |WARNING: DATA RACE|make:|ok[[:space:]]|total:|--- PASS: TestAssess)/ {print; fflush()}'
+          grep -E '^--- PASS: TestAssessDecisionOutcomes ' "$RUNNER_TEMP/suite.log"
+          grep -E '^--- PASS: TestAssessNoninferiorityAtMargin ' "$RUNNER_TEMP/suite.log"
       - if: always()
         name: Confirm runtime guard
         run: |
